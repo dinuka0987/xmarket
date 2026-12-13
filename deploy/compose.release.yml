@@ -1,0 +1,8 @@
+# Overrides local builds with the immutable image validated by the pipeline.
+services:
+  migrate:
+    image: ${XMARKET_IMAGE:?Set the release image digest}
+  web:
+    image: ${XMARKET_IMAGE:?Set the release image digest}
+  worker:
+    image: ${XMARKET_IMAGE:?Set the release image digest}

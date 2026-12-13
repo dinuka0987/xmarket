@@ -1,0 +1,275 @@
+name: XMarket CI/CD
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xmarket-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate:
+    name: Test and validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: xmarket
+          POSTGRES_PASSWORD: xmarket
+          POSTGRES_DB: xmarket
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd="pg_isready -U xmarket"
+          --health-interval=5s --health-timeout=5s --health-retries=10
+    env:
+      CI: 'true'
+      DATABASE_URL: postgresql://xmarket:xmarket@localhost:5432/xmarket
+      TEST_DATABASE_URL: postgresql://xmarket:xmarket@localhost:5432/xmarket
+      JWT_SECRET: ci-test-only-secret-at-least-thirty-two-characters
+      APP_ORIGIN: http://localhost:5173
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run db:generate
+      - run: npm run db:migrate
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: npm run test:production
+      - run: npm run test:deployment
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+      - name: Keep browser failure reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-failure-reports
+          path: |
+            frontend/test-results/
+            frontend/playwright-report/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  container:
+    name: Build and test Linux container
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: --health-cmd="redis-cli ping" --health-interval=5s --health-timeout=5s --health-retries=10
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: xmarket
+          POSTGRES_PASSWORD: xmarket
+          POSTGRES_DB: xmarket
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd="pg_isready -U xmarket"
+          --health-interval=5s --health-timeout=5s --health-retries=10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: xmarket:ci
+          build-args: |
+            VITE_FIREBASE_API_KEY=ci-public-fixture
+            VITE_FIREBASE_AUTH_DOMAIN=ci-fixture.firebaseapp.com
+            VITE_FIREBASE_PROJECT_ID=ci-fixture
+            VITE_FIREBASE_APP_ID=ci-public-fixture
+          cache-from: type=gha,scope=xmarket-ci
+          cache-to: type=gha,scope=xmarket-ci,mode=max
+      - name: Apply migrations from the built image
+        run: >-
+          docker run --rm --network host
+          -e DATABASE_URL=postgresql://xmarket:xmarket@localhost:5432/xmarket
+          xmarket:ci node scripts/prisma.mjs migrate deploy
+      - name: Start the production image against PostgreSQL
+        run: |
+          docker run -d --name xmarket-ci --network host \
+            -e DATABASE_URL=postgresql://xmarket:xmarket@localhost:5432/xmarket \
+            -e JWT_SECRET="$(openssl rand -hex 32)" \
+            -e APP_ORIGIN=https://ci.xmarket.test -e PORT=4100 xmarket:ci
+      - name: Verify the running container
+        run: node scripts/smoke-deployment.mjs http://127.0.0.1:4100
+      - name: Start and verify the Redis alert worker
+        run: |
+          docker run -d --name xmarket-worker-ci --network host \
+            -e DATABASE_URL=postgresql://xmarket:xmarket@localhost:5432/xmarket \
+            -e REDIS_URL=redis://localhost:6379 -e JWT_SECRET="$(openssl rand -hex 32)" \
+            -e APP_ORIGIN=https://ci.xmarket.test xmarket:ci node backend/dist/jobs/worker.js
+          docker exec -w /app/backend xmarket-worker-ci node --input-type=module -e '
+            import { Queue } from "bullmq";
+            const queue = new Queue("price-alerts", { connection: { host: "127.0.0.1", port: 6379 } });
+            try {
+              let scheduled = false;
+              for (let i = 0; i < 30; i++) {
+                if (await queue.getJobScheduler("check-every-minute")) { scheduled = true; break; }
+                await new Promise(resolve => setTimeout(resolve, 1000));
+              }
+              if (!scheduled) throw new Error("The worker did not register its alert schedule.");
+            } finally { await queue.close(); }
+          '
+      - name: Container diagnostics
+        if: failure()
+        run: |
+          docker logs --tail 100 xmarket-ci || true
+          docker logs --tail 100 xmarket-worker-ci || true
+      - name: Stop the test container
+        if: always()
+        run: docker rm -f xmarket-ci xmarket-worker-ci || true
+
+  publish:
+    name: Publish production image
+    needs: [validate, container]
+    if: >-
+      github.event_name != 'pull_request' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      vars.CD_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.release.outputs.image }}
+    env:
+      VITE_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY }}
+      VITE_FIREBASE_AUTH_DOMAIN: ${{ vars.VITE_FIREBASE_AUTH_DOMAIN }}
+      VITE_FIREBASE_PROJECT_ID: ${{ vars.VITE_FIREBASE_PROJECT_ID }}
+      VITE_FIREBASE_APP_ID: ${{ vars.VITE_FIREBASE_APP_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require real Firebase browser settings
+        run: |
+          for name in VITE_FIREBASE_API_KEY VITE_FIREBASE_AUTH_DOMAIN VITE_FIREBASE_PROJECT_ID VITE_FIREBASE_APP_ID; do
+            test -n "${!name}" || { echo "::error::$name must be set in repository Actions variables."; exit 1; }
+          done
+      - name: Resolve lowercase container name
+        id: repository
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: echo "image=ghcr.io/${REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push the release
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.repository.outputs.image }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          build-args: |
+            VITE_FIREBASE_API_KEY=${{ env.VITE_FIREBASE_API_KEY }}
+            VITE_FIREBASE_AUTH_DOMAIN=${{ env.VITE_FIREBASE_AUTH_DOMAIN }}
+            VITE_FIREBASE_PROJECT_ID=${{ env.VITE_FIREBASE_PROJECT_ID }}
+            VITE_FIREBASE_APP_ID=${{ env.VITE_FIREBASE_APP_ID }}
+          cache-from: type=gha,scope=xmarket-production
+          cache-to: type=gha,scope=xmarket-production,mode=max
+      - name: Record immutable release reference
+        id: release
+        env:
+          IMAGE_NAME: ${{ steps.repository.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: echo "image=$IMAGE_NAME@$DIGEST" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: Deploy production
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: production
+      url: ${{ vars.APP_ORIGIN }}
+    permissions:
+      contents: read
+      packages: read
+    concurrency:
+      group: xmarket-production
+      cancel-in-progress: false
+    env:
+      RELEASE_IMAGE: ${{ needs.publish.outputs.image }}
+      DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ vars.DEPLOY_USER }}
+      DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+      DEPLOY_PATH: ${{ vars.DEPLOY_PATH || '/opt/xmarket' }}
+      APP_ORIGIN: ${{ vars.APP_ORIGIN }}
+      DEPLOY_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Configure deployment connection
+        run: |
+          node scripts/check-cd.mjs
+          umask 077
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$RUNNER_TEMP/xmarket-key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$RUNNER_TEMP/xmarket-known-hosts"
+          tar -czf "$RUNNER_TEMP/xmarket-release.tar.gz" \
+            compose.production.yml deploy/compose.release.yml deploy/Caddyfile scripts/deploy-production.sh
+      - name: Upload release configuration
+        run: |
+          ssh_options=(-i "$RUNNER_TEMP/xmarket-key" -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$RUNNER_TEMP/xmarket-known-hosts")
+          ssh "${ssh_options[@]}" -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" "mkdir -p '$DEPLOY_PATH'"
+          scp "${ssh_options[@]}" -P "$DEPLOY_PORT" "$RUNNER_TEMP/xmarket-release.tar.gz" "$DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH/release.tar.gz"
+          ssh "${ssh_options[@]}" -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" "cd '$DEPLOY_PATH' && tar -xzf release.tar.gz"
+      - name: Pull, migrate, deploy and check health
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ssh_options=(-i "$RUNNER_TEMP/xmarket-key" -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$RUNNER_TEMP/xmarket-known-hosts")
+          printf '%s' "$REGISTRY_TOKEN" | ssh "${ssh_options[@]}" -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" \
+            "cd '$DEPLOY_PATH' && bash scripts/deploy-production.sh '$RELEASE_IMAGE' '$APP_ORIGIN' '$REGISTRY_USER'"
+      - name: Verify the public release
+        run: node scripts/smoke-deployment.mjs "$APP_ORIGIN"
+      - name: Record deployment
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          printf '### XMarket deployed\n\nCommit: `%s`\n\nImage: `%s`\n\nSite: %s\n' \
+            "$RELEASE_SHA" "$RELEASE_IMAGE" "$APP_ORIGIN" >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove temporary SSH credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/xmarket-key" "$RUNNER_TEMP/xmarket-known-hosts"

@@ -1,0 +1,150 @@
+generator client {
+  provider = "prisma-client-js"
+}
+datasource db {
+  provider = "postgresql"
+  url = env("DATABASE_URL")
+}
+model User {
+  id String @id @default(cuid())
+  name String
+  email String @unique
+  firebaseUid String? @unique
+  passwordHash String
+  role String @default("USER")
+  emailVerified Boolean @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  settings UserSettings?
+  sessions Session[]
+  tokens AuthToken[]
+  watchlists Watchlist[]
+  portfolios Portfolio[]
+  alerts PriceAlert[]
+  notifications Notification[]
+  conversations AIConversation[]
+  screeners SavedScreener[]
+}
+model Session {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields:[userId], references:[id], onDelete:Cascade)
+  tokenHash String @unique
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  @@index([userId])
+}
+model AuthToken {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields:[userId], references:[id], onDelete:Cascade)
+  tokenHash String @unique
+  kind String
+  expiresAt DateTime
+  @@index([userId])
+}
+model UserSettings {
+  id String @id @default(cuid())
+  userId String @unique
+  user User @relation(fields:[userId], references:[id], onDelete:Cascade)
+  theme String @default("dark")
+  preferredCurrency String @default("USD")
+  notificationPreferences Json @default("{}")
+}
+model Watchlist {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields:[userId], references:[id], onDelete:Cascade)
+  name String
+  createdAt DateTime @default(now())
+  stocks WatchlistStock[]
+  @@index([userId])
+}
+model WatchlistStock {
+  id String @id @default(cuid())
+  watchlistId String
+  watchlist Watchlist @relation(fields:[watchlistId], references:[id], onDelete:Cascade)
+  symbol String
+  position Int @default(0)
+  addedAt DateTime @default(now())
+  @@unique([watchlistId,symbol])
+}
+model Portfolio {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields:[userId], references:[id], onDelete:Cascade)
+  name String
+  baseCurrency String @default("USD")
+  createdAt DateTime @default(now())
+  transactions Transaction[]
+  @@index([userId])
+}
+model Transaction {
+  id String @id @default(cuid())
+  portfolioId String
+  portfolio Portfolio @relation(fields:[portfolioId], references:[id], onDelete:Cascade)
+  symbol String
+  transactionType String
+  quantity Decimal @db.Decimal(24,10)
+  price Decimal @db.Decimal(24,10)
+  fees Decimal @default(0) @db.Decimal(24,10)
+  currency String @default("USD")
+  transactionDate DateTime
+  createdAt DateTime @default(now())
+  @@index([portfolioId,transactionDate])
+}
+model PriceAlert {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields:[userId], references:[id], onDelete:Cascade)
+  symbol String
+  condition String
+  targetPrice Decimal @db.Decimal(24,10)
+  enabled Boolean @default(true)
+  createdAt DateTime @default(now())
+  @@index([userId])
+  @@index([enabled,symbol])
+}
+model Notification {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields:[userId], references:[id], onDelete:Cascade)
+  title String
+  message String
+  isRead Boolean @default(false)
+  createdAt DateTime @default(now())
+  @@index([userId,createdAt])
+}
+model AIConversation {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields:[userId], references:[id], onDelete:Cascade)
+  title String
+  createdAt DateTime @default(now())
+  messages AIMessage[]
+  @@index([userId])
+}
+model AIMessage {
+  id String @id @default(cuid())
+  conversationId String
+  conversation AIConversation @relation(fields:[conversationId], references:[id], onDelete:Cascade)
+  role String
+  content String
+  createdAt DateTime @default(now())
+  @@index([conversationId,createdAt])
+}
+model SavedScreener {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields:[userId], references:[id], onDelete:Cascade)
+  name String
+  filters Json
+  @@index([userId])
+}
+model AuditLog {
+  id String @id @default(cuid())
+  userId String?
+  action String
+  createdAt DateTime @default(now())
+  @@index([userId,createdAt])
+}

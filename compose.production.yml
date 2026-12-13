@@ -1,0 +1,77 @@
+name: xmarket
+x-app: &app
+  image: xmarket:production
+  build:
+    context: .
+    dockerfile: Dockerfile
+    args:
+      VITE_FIREBASE_API_KEY: ${VITE_FIREBASE_API_KEY:?Set Firebase web configuration}
+      VITE_FIREBASE_AUTH_DOMAIN: ${VITE_FIREBASE_AUTH_DOMAIN:?Set Firebase auth domain}
+      VITE_FIREBASE_PROJECT_ID: ${VITE_FIREBASE_PROJECT_ID:?Set Firebase project ID}
+      VITE_FIREBASE_APP_ID: ${VITE_FIREBASE_APP_ID:?Set Firebase app ID}
+  env_file: .env.production
+  environment: &environment
+    NODE_ENV: production
+    PORT: 4000
+    TRUST_PROXY: 1
+    DATABASE_URL: postgresql://xmarket:${POSTGRES_PASSWORD:?Set a database password}@postgres:5432/xmarket
+    REDIS_URL: redis://redis:6379
+  init: true
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: xmarket
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a database password}
+      POSTGRES_DB: xmarket
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U xmarket]
+      interval: 5s
+      retries: 10
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      retries: 10
+  migrate:
+    <<: *app
+    restart: 'no'
+    command: [node, scripts/prisma.mjs, migrate, deploy]
+    healthcheck: { disable: true }
+    depends_on:
+      postgres: { condition: service_healthy }
+  web:
+    <<: *app
+    expose: ['4000']
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+  worker:
+    <<: *app
+    command: [node, backend/dist/jobs/worker.js]
+    healthcheck: { disable: true }
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+  proxy:
+    image: caddy:2-alpine
+    environment:
+      DOMAIN: ${DOMAIN:?Set your public hostname}
+    ports: ['80:80', '443:443']
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+    depends_on:
+      web: { condition: service_healthy }
+
+volumes:
+  postgres-data:
+  caddy-data:
+  caddy-config:

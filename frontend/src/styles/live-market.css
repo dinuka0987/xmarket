@@ -1,0 +1,75 @@
+.quote-timestamp {
+  display: block;
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: 9px;
+}
+.watchlist-live-price {
+  margin-left: auto;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.watchlist-live-price small {
+  display: block;
+}
+.portfolio-setup {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 17px 20px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  border-radius: 13px;
+  margin: -3px 0 22px;
+}
+.portfolio-setup > svg {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+.portfolio-setup strong {
+  font-size: 12px;
+  font-weight: 550;
+}
+.portfolio-setup p {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 5px;
+  line-height: 1.8;
+}
+.portfolio-setup > .button {
+  margin-left: auto;
+}
+@media (max-width: 650px) {
+  .portfolio-setup {
+    flex-wrap: wrap;
+    padding: 16px;
+    gap: 10px;
+  }
+  .portfolio-setup > div {
+    flex: 1;
+    min-width: 200px;
+  }
+  .portfolio-setup > .button {
+    margin-left: 32px;
+    font-size: 10px;
+  }
+  .connection-strip > span:first-child {
+    line-height: 1.7;
+  }
+}
+.price-update {
+  animation: price-arrived 0.6s ease-out;
+}
+@keyframes price-arrived {
+  from {
+    color: var(--accent);
+  }
+  to {
+    color: var(--text);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .price-update {
+    animation: none;
+  }
+}
